@@ -1,0 +1,727 @@
+#!/usr/bin/python3 -I
+"""Mac Studio 标准账户开通。无参数交互填写，默认不创建；文件方式默认仅预演。"""
+import argparse
+import base64
+import contextlib
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import plistlib
+import pwd
+import re
+import select
+import shlex
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import zlib
+from pathlib import Path
+
+if "_STUDIO_TARGET" in globals():
+    ADMIN, HOST, TEAM, PROTECTED, SSH_ALIAS = (_STUDIO_TARGET[k] for k in
+        ("admin", "host", "team", "protected", "alias"))
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from studio_manager.constants import ADMIN, HOST, TEAM, PROTECTED, SSH_ALIAS, bind_source
+ACCESS = "com.apple.access_ssh"
+USERS = Path('/Users')
+KEYS = Path('/private/etc/ssh/authorized_keys')
+POLICY = KEYS.parent / 'sshd_config.d/200-team-hardening.conf'
+ENV = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL='en_US.UTF-8')
+RECOVERY = ('若中断或结果不明，请另开受信 SSH 会话 核对本次用户名、UID、家目录、'
+            '组和集中公钥指纹。若已放行，核实是本次新账户后，先用 sudo dseditgroup '
+            '-o edit -n . -d 用户名 -t user com.apple.access_ssh 撤销并复核。'
+            '用 dsmemberutil checkmembership -U 用户名 -G com.apple.access_ssh 和 id -G 用户名 核查，'
+            '撤权不明时保留 团队组 的集中公钥限制。保留账户与家目录，勿重跑或覆盖文件，'
+            '交管理员核查残留及可能已建立的会话。')
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def run(*args, data=b''):
+    p = subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       env=ENV, timeout=30)
+    require(p.returncode == 0, f'{args[0]} 检查或操作失败（退出码 {p.returncode}）')
+    return p.stdout
+
+
+def read_file(path, limit=65536, central=False):
+    fd = os.open(path, os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY)
+    with os.fdopen(fd, 'rb') as f:
+        s = os.fstat(fd)
+        require(stat.S_ISREG(s.st_mode) and s.st_size <= limit, '文件须为大小合规的普通文件')
+        if central:
+            require(s.st_uid == s.st_gid == 0 and not s.st_mode & 0o022
+                    and s.st_nlink == 1, '集中公钥或配置文件属主、权限或链接异常')
+        result = f.read(limit + 1)
+        require(len(result) <= limit, '文件过大')
+        return result
+
+
+def fingerprint(line):
+    fields = run('/usr/bin/ssh-keygen', '-l', '-E', 'sha256', '-f', '-', data=line).split()
+    require(len(fields) >= 3 and fields[1].startswith(b'SHA256:'), '无效 SSH 公钥')
+    return fields[1].decode()
+
+
+def check_user(user):
+    require(re.fullmatch('[a-z][a-z0-9_]{0,30}', user), '用户名须为 1–31 位小写字母、数字、下划线，字母开头')
+    return user
+
+
+def check_name(name):
+    require(1 <= len(name) <= 64 and name[0].isalnum() and name == name.strip()
+            and all(c.isalnum() or c in ' .·_-' for c in name), '姓名须为中英文或数字，可含空格、点、间隔号、下划线和短横线')
+    return name
+
+
+def validate(user, name, raw):
+    check_user(user)
+    check_name(name)
+    require(len(raw) <= 8192, '公钥输入超过 8192 字节')
+    match = re.fullmatch(rb'(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521))'
+                         rb'[ \t]+([A-Za-z0-9+/]+=*)(?:[ \t]+[^\x00-\x1f\x7f]*)?(?:\r?\n)?', raw)
+    require(match, '须提供单行普通 OpenSSH 公钥，不接受选项、证书、私钥或多行')
+    kind, encoded = match.groups()
+    blob = base64.b64decode(encoded, validate=True)
+    require(base64.b64encode(blob) == encoded, '公钥编码异常')
+    line = kind + b' ' + encoded + b'\n'  # 丢弃不可信注释
+    fp = fingerprint(line)
+    expected = base64.b64encode(hashlib.sha256(blob).digest()).rstrip(b'=').decode()
+    require(fp == 'SHA256:' + expected, '公钥指纹不一致')
+    if kind == b'ssh-rsa':
+        require(int(run('/usr/bin/ssh-keygen', '-lf', '-', data=line).split()[0]) >= 3072,
+                'RSA 至少需要 3072 位')
+    return line, fp
+
+
+def records(table, *attrs):
+    rows = plistlib.loads(run('/usr/bin/dscl', '-plist', '.', '-readall',
+                             '/' + table, 'RecordName', *attrs))
+    require(rows and isinstance(rows, list), '无法读取本地目录服务')
+    return [{k.split(':')[-1]: v for k, v in row.items()} for row in rows]
+
+
+def trusted(path):
+    s = path.lstat()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022
+            and len(run('/bin/ls', '-lde', str(path)).splitlines()) == 1,
+            f'目录非 root 管理、存在链接或有额外写入风险 {path}')
+
+
+def no_duplicate(path, fp, central):
+    for line in read_file(path, central=central).splitlines():
+        if line.strip() and not line.lstrip().startswith(b'#'):
+            require(fingerprint(line + b'\n') != fp, '公钥指纹已获授权，拒绝复用')
+
+
+def inspect_path(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None  # 仅 ENOENT 表示不存在，权限或 I/O 错误必须停止
+
+
+def preflight(user, name, fp):
+    for d in [*reversed(KEYS.parents), KEYS, USERS, POLICY.parent]:
+        trusted(d)
+    require(KEYS.stat().st_gid == 0 and os.path.realpath('/etc/ssh/authorized_keys') == str(KEYS),
+            '集中公钥目录路径或属组异常')
+    cfg = [' '.join(x.lower().split()) for x in read_file(POLICY, central=True).decode().splitlines()
+           if x.strip() and not x.lstrip().startswith('#')]
+    require(all(x in cfg for x in ['authenticationmethods publickey', 'passwordauthentication no',
+                                   'kbdinteractiveauthentication no', 'allowgroups ' + ACCESS])
+            and cfg[-2:] == ['match group ' + TEAM, 'authorizedkeysfile /etc/ssh/authorized_keys/%u'],
+            'SSH 加固配置与预期不符')
+    require(inspect_path(USERS/user) is None and inspect_path(KEYS/user) is None, '家目录或集中公钥路径已存在')
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        pass
+    else:
+        raise ValueError('用户名已存在')
+    names = {name.casefold(), user}
+    uids, guids = set(), set()
+    for row in records('Users', 'RealName', 'UniqueID', 'GeneratedUID', 'NFSHomeDirectory'):
+        require(not any(n.casefold() in names for n in row['RecordName'] + row.get('RealName', [])),
+                '用户名或姓名与已有账户冲突')
+        require(all(os.path.normpath(h).casefold() != str(USERS/user).casefold()
+                    for h in row.get('NFSHomeDirectory', [])), '该家目录已被其他账户登记')
+        uids.update(map(int, row.get('UniqueID', [])))
+        guids.update(x.upper() for x in row.get('GeneratedUID', []))
+    groups = {}
+    for row in records('Groups', 'PrimaryGroupID', 'GroupMembership', 'GeneratedUID'):
+        require(not any(n.casefold() in names for n in row.get('GroupMembership', [])),
+                '发现遗留的同名组成员，请人工核查')
+        for g in row['RecordName']:
+            if g in ('admin', 'staff', TEAM, ACCESS):
+                groups[g] = (int(row['PrimaryGroupID'][0]), row['GeneratedUID'][0])
+    require(groups['admin'][0] == 80 and groups['staff'][0] == 20
+            and len({gid for gid, _ in groups.values()}) == 4,
+            '用户组配置异常')
+    for path in KEYS.iterdir():
+        no_duplicate(path, fp, True)
+    return uids, guids, groups
+
+
+def member(user, group):
+    out = run('/usr/bin/dsmemberutil', 'checkmembership', '-U', user, '-G', group).strip()
+    require(out in (b'user is a member of the group', b'user is not a member of the group'),
+            '无法确认组成员身份')
+    return out == b'user is a member of the group'
+
+
+def edit(user, group, flag):
+    run('/usr/sbin/dseditgroup', '-o', 'edit', '-n', '.', flag, user, '-t', 'user', group)
+
+
+def identity(user):
+    attrs = ['UniqueID', 'PrimaryGroupID', 'GeneratedUID', 'NFSHomeDirectory', 'UserShell']
+    row = plistlib.loads(run('/usr/bin/dscl', '-plist', '.', '-read', '/Users/' + user,
+                             'RecordName', *attrs))
+    require(row['dsAttrTypeStandard:RecordName'] == [user], '本地账户名不符')
+    return tuple(row['dsAttrTypeStandard:' + k][0] for k in attrs)
+
+
+def group_record(group, groups):
+    row = plistlib.loads(run('/usr/bin/dscl', '-plist', '.', '-read', '/Groups/' + group,
+                             'GroupMembership', 'GroupMembers', 'PrimaryGroupID', 'GeneratedUID'))
+    gid, guid = groups[group]
+    require(row['dsAttrTypeStandard:PrimaryGroupID'] == [str(gid)]
+            and row['dsAttrTypeStandard:GeneratedUID'] == [guid], f'组标识变化 {group}')
+    return row
+
+
+def in_group(user, ident, groups, group):
+    row = group_record(group, groups)
+    direct = (user in row.get('dsAttrTypeStandard:GroupMembership', []) or
+              ident[2] in row.get('dsAttrTypeStandard:GroupMembers', []))
+    ids = set(map(int, run('/usr/bin/id', '-G', user).split()))
+    require(direct == member(user, group) == (groups[group][0] in ids),
+            f'组记录与有效权限不一致 {group}')
+    return direct
+
+
+def verify_groups(user, ident, groups, team, access):
+    require(identity(user) == ident, '新账户标识发生变化')
+    for g, wanted in [('admin', False), (TEAM, team), (ACCESS, access)]:
+        require(in_group(user, ident, groups, g) == wanted, f'组身份校验失败 {g}')
+
+
+def file_id(s):
+    return s.st_dev, s.st_ino
+
+
+def check_home(user, ident, parent, original=None, started=None):
+    # /Users 开户前已确认可信且目标不存在。只操作目录描述符，不递归、不改属主。
+    path = USERS/user
+    trusted(USERS)
+    require(file_id(USERS.lstat()) == parent and str(path) == ident[3], '家目录父路径变化')
+    before = path.lstat()
+    require(stat.S_ISDIR(before.st_mode) and before.st_dev == parent[0]
+            and before.st_uid == int(ident[0]) and before.st_gid == int(ident[1])
+            and (original is None or file_id(before) == original), '家目录类型、标识或属主异常')
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        s = os.fstat(fd)
+        mode = stat.S_IMODE(s.st_mode)
+        listing = run('/bin/ls', '-lde', str(path)).splitlines()
+        require(listing and [x.strip() for x in listing[1:]] in ([], [b'0: group:everyone deny delete']),
+                '家目录 ACL 未知，停止处理')
+        require(file_id(s) == file_id(before) == file_id(path.lstat())
+                and s.st_uid == before.st_uid and s.st_gid == before.st_gid
+                and identity(user) == ident, '家目录或账户已变化')
+        if original is None:
+            require(started is not None and started <= s.st_birthtime <= time.time(),
+                    '无法确认家目录是本次新建，拒绝处理')
+        if mode != 0o700:
+            require(original is None and mode in (0o711, 0o750, 0o751, 0o755),
+                    '家目录权限异常，拒绝修改')
+            os.fchmod(fd, 0o700)
+        after = os.fstat(fd)
+        require(file_id(path.lstat()) == file_id(after) == file_id(before)
+                and after.st_uid == before.st_uid and after.st_gid == before.st_gid
+                and stat.S_IMODE(after.st_mode) == 0o700, '家目录权限复核失败')
+        return file_id(after)
+    finally:
+        os.close(fd)
+
+
+def connection():
+    client, _, local, port = os.environ['SSH_CONNECTION'].split()
+    return f'host={ipaddress.ip_address(client)},addr={ipaddress.ip_address(client)},' \
+           f'laddr={ipaddress.ip_address(local)},lport={int(port)}'
+
+
+def policy(user, team=True):
+    lines = run('/usr/sbin/sshd', '-T', '-C', f'user={user},' + connection())
+    # macOS 的 sshd -T 会输出混合大小写指令，路径和值仍须精确匹配。
+    rules = [x.split() for x in lines.decode().splitlines() if x.strip()]
+    checks = [('allowgroups', ACCESS), ('strictmodes', 'yes'),
+              ('authenticationmethods', 'publickey'), ('pubkeyauthentication', 'yes'),
+              ('passwordauthentication', 'no'), ('kbdinteractiveauthentication', 'no'),
+              ('authorizedkeyscommand', 'none'), ('trustedusercakeys', 'none')]
+    if team:
+        checks.append(('authorizedkeysfile', '/etc/ssh/authorized_keys/%u'))
+    for k, v in checks:
+        require([x[1:] for x in rules if x[0].lower() == k] == [[v]],
+                '有效 SSH 配置不符 ' + k)
+
+
+class Attempt:
+    # 先记写入意图，再调用系统工具。命令报错也可能已经部分生效。
+    stage = '创建账户'
+    ident = parent = home_id = key_id = pending = None
+    team_attempted = access_attempted = False
+
+
+def install(path, line, state):
+    fd, temp = tempfile.mkstemp(dir=KEYS, prefix='.pending-')
+    state.pending = Path(temp)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(line)
+            f.flush()
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o644)
+            os.fsync(fd)
+            state.key_id = file_id(os.fstat(fd))
+        os.link(temp, path)  # 目标已存在时原子失败，绝不替换
+    finally:
+        os.unlink(temp)
+        state.pending = None
+
+
+def verify_key(path, state, line):
+    s = path.lstat()
+    require(file_id(s) == state.key_id and stat.S_IMODE(s.st_mode) == 0o644
+            and read_file(path, central=True) == line
+            and file_id(path.lstat()) == state.key_id, '集中公钥复核失败')
+
+
+def recover(user, groups, state, line):
+    ident, path = state.ident, KEYS/user
+    notes = []
+    unknown = '未知，须人工核查'
+
+    def same_user():
+        require(ident is not None and identity(user) == ident
+                and pwd.getpwuid(int(ident[0])).pw_name == user, '无法确认账户身份')
+
+    def remove_group(group):
+        same_user()
+        group_record(group, groups)
+        edit(user, group, '-d')
+        same_user()
+        require(not in_group(user, ident, groups, group), '撤销结果未确认')
+
+    # 各项独立处理，断线时也先完成补偿再尝试输出。
+    access_clear = not state.access_attempted
+    if state.access_attempted:
+        try:
+            remove_group(ACCESS)
+            access_clear = True
+        except Exception:
+            notes.append(f'{ACCESS} 撤销出错或未确认')
+    # 若原子链接已成功但临时名未清除，先核对同一文件，再重试清理临时名。
+    if state.pending is not None:
+        try:
+            temp = inspect_path(state.pending)
+            if temp is not None:
+                require(file_id(temp) == state.key_id and stat.S_ISREG(temp.st_mode)
+                        and read_file(state.pending) == line, '临时文件已变化')
+                state.pending.unlink()
+            require(inspect_path(state.pending) is None, '未清理临时名')
+            state.pending = None
+        except Exception:
+            notes.append(f'临时公钥清理未确认 {state.pending}')
+    key_removed = key_clear = False
+    try:
+        if state.key_id is not None and inspect_path(path) is not None:
+            verify_key(path, state, line)
+            path.unlink()
+            key_removed = True
+        require(inspect_path(path) is None, '公钥路径仍存在')
+        key_clear = True
+    except Exception:
+        notes.append(f'无法确认清理 {path}，勿覆盖或盲删')
+    # 团队组 决定公钥来源。入组前已验证 AllowGroups，仅在仍禁止 SSH、
+    # 集中公钥不存在、家目录未变且没有个人 .ssh 时才尝试撤销本次团队关系。
+    team_removed = False
+    if state.team_attempted:
+        try:
+            same_user()
+            if in_group(user, ident, groups, TEAM):
+                require(access_clear and key_clear and state.pending is None and inspect_path(path) is None,
+                        '撤权或公钥清理未确认')
+                policy(user)
+                check_home(user, ident, state.parent, original=state.home_id)
+                require(inspect_path(USERS/user/'.ssh') is None, '家目录已有 .ssh')
+                verify_groups(user, ident, groups, True, False)
+                try:
+                    remove_group(TEAM)
+                    verify_groups(user, ident, groups, False, False)
+                    policy(user, team=False)
+                    team_removed = True
+                except Exception:
+                    # 退组命令可能已生效。确认同一身份且确实退出后才恢复限制。
+                    same_user()
+                    if not in_group(user, ident, groups, TEAM):
+                        edit(user, TEAM, '-a')
+                        require(in_group(user, ident, groups, TEAM), '恢复团队限制失败')
+                        notes.append('退组后复核失败，已恢复本次团队关系')
+                    raise
+        except Exception:
+            notes.append('团队关系未安全撤销或复核失败，先核查 SSH 限制，勿自行退组')
+
+    summary = [f'失败阶段：{state.stage}。{user} 当前状态（不删除账户或家目录）']
+
+    def report(label, check):
+        try:
+            value = check()
+        except Exception:
+            value = unknown
+        summary.append(f'  {label}：{value}')
+
+    def account():
+        if ident is None:
+            found = any(user in row['RecordName'] for row in records('Users'))
+            return '发现同名记录，归属未知' if found else '本地未查到同名记录'
+        same_user()
+        return f'新账户保留，UID {ident[0]}，GUID {ident[2]}'
+
+    def home():
+        s = inspect_path(USERS/user)
+        if s is None:
+            return '不存在'
+        if (not stat.S_ISDIR(s.st_mode) or file_id(s) != state.home_id
+                or ident is None or s.st_uid != int(ident[0])):
+            return '路径存在，对象归属未知，勿改动'
+        return f'仍保留，UID {s.st_uid}，权限 {stat.S_IMODE(s.st_mode):04o}'
+
+    def group_status(g, attempted):
+        same_user()
+        if in_group(user, ident, groups, g):
+            return '仍为成员'
+        return '已核实不在组内' if attempted else '非成员'
+
+    def key_status():
+        if inspect_path(path) is None:
+            return '已撤销并复核' if key_removed else '不存在'
+        verify_key(path, state, line)
+        return '本次公钥仍残留'
+
+    report('账户 ' + user, account)
+    report(str(USERS/user), home)
+    report('admin', lambda: group_status('admin', False))
+    report(ACCESS, lambda: group_status(ACCESS, state.access_attempted))
+    report(str(path), key_status)
+    if state.pending is not None:
+        report(str(state.pending), lambda: '临时文件残留' if inspect_path(state.pending) else '不存在')
+    report(TEAM, lambda: group_status(TEAM, team_removed))
+    print('\n'.join(summary + notes), file=sys.stderr, flush=True)
+
+
+def provision(user, name, line, fp):
+    trusted(KEYS)
+    lock = os.open(KEYS, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        uids, guids, groups = preflight(user, name, fp)
+        print('开户前检查 sshd -t，失败将不尝试开户。', flush=True)
+        run('/usr/sbin/sshd', '-t')
+        path = KEYS/user
+        state = Attempt()
+        state.parent = file_id(USERS.lstat())
+        require(inspect_path(USERS/user) is None, '家目录已存在')
+        try:
+            print('请在系统隐藏提示中输入新账户的独立强密码，勿使用管理员密码。', flush=True)
+            started = time.time()
+            rc = subprocess.call(['/usr/sbin/sysadminctl', '-addUser', user, '-fullName', name,
+                                  '-home', str(USERS/user), '-shell', '/bin/zsh', '-GID', '20',
+                                  '-password', '-'], env=ENV)
+            require(rc == 0, '创建账户失败')
+            state.stage = '核验新账户和家目录'
+            ident = identity(user)
+            uid, gid, guid, home, shell = ident
+            require(int(uid) >= 501 and int(uid) not in uids and guid and guid.upper() not in guids
+                    and gid == '20' and home == str(USERS/user) and shell == '/bin/zsh'
+                    and pwd.getpwuid(int(uid)).pw_name == user
+                    and pwd.getpwnam(user).pw_uid == int(uid), '账户或主组校验失败')
+            state.ident = ident
+            print(f'新账户 {user} UID {uid}', flush=True)
+            verify_groups(user, ident, groups, False, False)
+            state.home_id = check_home(user, ident, state.parent, started=started)
+            state.stage = '核验入组前 SSH 限制'
+            policy(user, team=False)
+            state.stage = '加入并复核 ' + TEAM
+            state.team_attempted = True
+            edit(user, TEAM, '-a')
+            verify_groups(user, ident, groups, True, False)
+            state.stage = '核验团队 SSH 策略'
+            policy(user)
+            state.stage = '安装并复核集中公钥'
+            install(path, line, state)
+            for access in (False, True):
+                verify_key(path, state, line)
+                verify_groups(user, ident, groups, True, access)
+                check_home(user, ident, state.parent, original=state.home_id)
+                if not access:
+                    state.stage = '加入并复核 ' + ACCESS
+                    state.access_attempted = True
+                    edit(user, ACCESS, '-a')
+            state.stage = '最终 SSH 策略核验'
+            policy(user)
+            print(f'已核验标准账户 {user}，家目录 {home}，集中公钥 {fp}，SSH 已放行。', flush=True)
+        except BaseException:
+            for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                signal.signal(sig, signal.SIG_IGN)
+            recover(user, groups, state, line)
+            raise
+    finally:
+        os.close(lock)
+
+
+def remote():
+    code, arg, phase = sys.argv[1:]
+    user, name, key, expected = json.loads(base64.b64decode(arg))
+    line, fp = validate(user, name, key.encode())
+    require(fp == expected and socket.gethostname() == HOST, '主机名或公钥指纹不符')
+    if phase == 'root':
+        require(os.getuid() == os.geteuid() == 0 and sys.stdin.isatty(), '需要 sudo 交互终端')
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(sig, signal.default_int_handler)
+        provision(user, name, line, fp)
+        return
+    require(pwd.getpwuid(os.getuid()).pw_name == ADMIN and member(ADMIN, 'admin'), 'SSH 管理员身份不符')
+    connection()
+    preflight(user, name, fp)
+    no_duplicate(USERS/ADMIN/'.ssh/authorized_keys', fp, False)
+    print(f'只读检查通过。{ADMIN}@{HOST} → 标准账户 {user}（{name}）\n'
+          f'家目录 {USERS/user}，加入 {TEAM}，写入 {KEYS/user}，最后加入 {ACCESS}。\n'
+          f'请与同事独立核对指纹 {fp}', flush=True)
+    if phase == 'preview':
+        print('仅预演，未提权或写入。只检查静态加固片段，未验证 sshd 有效配置、开户及登录。')
+        return
+    require(phase == 'apply' and sys.stdin.isatty(), '需要交互终端')
+    confirm = 'CREATE ' + user
+    # 连接时提前输入的文本、含额外行的粘贴均不能触发 sudo。
+    with private_terminal() as fd:
+        reply = answer(fd, f'确认新建请输入 {confirm}（不回显），其他输入取消：')
+        require(reply == confirm.encode(), '已取消')
+    no_duplicate(USERS/ADMIN/'.ssh/authorized_keys', fp, False)
+    print(f'接下来由 sudo 验证 {ADMIN} 管理员密码，之后按提示设置新账户密码。', flush=True)
+    os.execv('/usr/bin/sudo', ['sudo', '-k', '--', '/usr/bin/env', '-i', 'HOME=/var/root',
+                               'SSH_CONNECTION=' + os.environ['SSH_CONNECTION'],
+                               *[k + '=' + v for k, v in ENV.items()], *PY, code, arg, 'root'])
+
+
+# SSH 命令只传固定引导程序和编码后的程序、公钥及身份信息，标准输入始终留给终端。
+PY = ['/usr/bin/python3', '-I', '-B', '-S', '-c',
+      'import sys,zlib,base64;d={"__name__":"studio"};'
+      'exec(zlib.decompress(base64.b64decode(sys.argv[1])),d);d["guard"](d["remote"])']
+
+
+def connect(user, name, line, fp, apply):
+    if apply:
+        require(all(f.isatty() for f in (sys.stdin, sys.stdout, sys.stderr)), '正式开通须使用交互终端')
+    print(f'本地公钥 {fp}', flush=True)
+    code = base64.b64encode(zlib.compress(bind_source(Path(__file__).read_bytes()))).decode()
+    arg = base64.b64encode(json.dumps([user, name, line.decode(), fp]).encode()).decode()
+    cmd = shlex.join([*PY, code, arg, 'apply' if apply else 'preview'])
+    ssh = ['/usr/bin/ssh', '-t' if apply else '-T', '-oStrictHostKeyChecking=yes',
+           '-oUpdateHostKeys=no', '-oControlPath=none', '-oClearAllForwardings=yes',
+           '-oForwardAgent=no', '-oForwardX11=no', '-oBatchMode=yes', '-oConnectTimeout=10',
+           '-oPermitLocalCommand=no', '-l', ADMIN, SSH_ALIAS, cmd]
+    try:
+        require(subprocess.call(ssh, stdin=None if apply else subprocess.DEVNULL) == 0, 'SSH 操作未完成')
+    except BaseException:
+        if apply:
+            print(RECOVERY.replace('用户名', user), file=sys.stderr)
+        raise
+
+
+@contextlib.contextmanager
+def private_terminal():
+    require(all(f.isatty() for f in (sys.stdin, sys.stdout, sys.stderr)),
+            '交互填写需要终端，请直接运行脚本，或用 --dry-run 用户名 公钥.pub')
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    mode = termios.tcgetattr(fd)
+    # 不用行缓冲，避免长公钥被终端截断，且不让多余输入进入下一次确认。
+    mode[0] &= ~(termios.ICRNL | termios.INLCR | termios.IGNCR | termios.IXON)
+    mode[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON | termios.IEXTEN)
+    mode[6][termios.VMIN], mode[6][termios.VTIME] = 1, 0
+    handlers = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP):
+            handlers[sig] = signal.signal(sig, signal.default_int_handler)
+        termios.tcsetattr(fd, termios.TCSAFLUSH, mode)
+        print('\033[?2004h', end='', flush=True)
+        yield fd
+    finally:
+        try:
+            termios.tcsetattr(fd, termios.TCSAFLUSH, saved)
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+            print('\033[?2004l', end='', flush=True)
+
+
+def answer(fd, prompt):
+    # 支持终端的括号粘贴标记。粘贴末尾可带一个换行，仍需单独按回车。
+    start, end = b'\033[200~', b'\033[201~'
+    termios.tcflush(fd, termios.TCIFLUSH)
+    print(prompt, end='', flush=True)
+    buf = bytearray()
+    while True:
+        chunk = os.read(fd, 4096)
+        if not chunk or b'\x04' in chunk:
+            raise EOFError
+        if b'\x03' in chunk:
+            raise KeyboardInterrupt
+        buf.extend(chunk)
+        if len(buf) > 8210:
+            while select.select([fd], [], [], 0.2)[0]:
+                if not os.read(fd, 4096):
+                    raise EOFError
+            raise ValueError('输入过长，已丢弃，请仅粘贴单行公钥')
+        if buf.count(start) > buf.count(end):
+            continue
+        raw = bytes(buf).replace(b'\r\n', b'\n').replace(b'\r', b'\n')
+        raw = raw.replace(b'\n' + end, end).replace(start, b'').replace(end, b'')
+        if b'\n' not in raw:
+            continue
+        # 未启用括号粘贴时，换行后的输入也按同一次粘贴处理。
+        if select.select([fd], [], [], 0.15)[0]:
+            continue
+        print(flush=True)
+        require(raw.count(b'\n') == 1 and raw.endswith(b'\n'),
+                '检测到多行输入，整段已丢弃。请每次只提交一行')
+        return raw[:-1]
+
+
+def ask(fd, prompt, parse):
+    while True:
+        try:
+            value = answer(fd, prompt).decode('utf-8')
+            # 关闭行规程后仍允许退格和 Ctrl+U 编辑，仅在已确认单行后处理。
+            chars = []
+            for ch in value:
+                if ch in ('\x7f', '\b'):
+                    if chars:
+                        chars.pop()
+                elif ch == '\x15':
+                    chars.clear()
+                else:
+                    chars.append(ch)
+            return parse(''.join(chars))
+        except UnicodeError:
+            print('输入编码无效，请使用 UTF-8 重新输入。')
+        except ValueError as err:
+            print(f'{err}，请重新输入。')
+
+
+def interactive(preview_only):
+    with private_terminal() as fd:
+        print('Mac Studio 标准账户 · 先预演，默认不创建。Ctrl+C 或 Ctrl+D 取消。')
+        print('输入时不回显。退格可修改，Ctrl+U 清空，回车提交后显示用户名和姓名。')
+        while True:
+            user = ask(fd, '1/3 用户名：', check_user)
+            print(f'用户名 {user}')
+            name = ask(fd, '2/3 姓名（可中文，回车沿用用户名）：', lambda v: check_name(v or user))
+            print(f'姓名 {name}')
+
+            def public_key(value):
+                try:
+                    return validate(user, name, value.encode())
+                except ValueError:
+                    raise ValueError('公钥无效，请粘贴单行 OpenSSH 公钥全文（Ed25519、ECDSA 或 RSA ≥3072 位），勿粘贴私钥') from None
+
+            line, fp = ask(fd, '3/3 粘贴单行 OpenSSH 公钥全文（不回显，切勿粘贴私钥），按回车：', public_key)
+            print(f'只读预演 · {ADMIN}@{HOST} · 标准账户 {user}（{name}）')
+            try:
+                connect(user, name, line, fp, False)
+            except ValueError:
+                if preview_only:
+                    raise
+                if answer(fd, '预演失败。输入 r 重新填写，其他输入退出：').lower() == b'r':
+                    continue
+                raise
+            if preview_only:
+                return
+            choice = answer(fd, '核对主机、姓名和指纹后继续开户？[y/N，r 重新填写]：').lower()
+            if choice == b'r':
+                continue
+            if choice != b'y':
+                print('已结束，仅完成预演，未创建账户。')
+                return
+            break
+    # 恢复本机终端后再交给 SSH；远端重新预检并要求 CREATE 和 sudo 验证。
+    connect(user, name, line, fp, True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False, add_help=False,
+        usage='%(prog)s [--dry-run]  或  %(prog)s [--dry-run | --apply] 用户名 公钥.pub [姓名]',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""示例（MacBook Pro 本机，需两端已安装 Apple 命令行工具）
+  ./mac-studio-add-user
+  ./mac-studio-add-user --dry-run sample ~/Downloads/sample.pub '示例用户'
+  ./mac-studio-add-user --apply sample ~/Downloads/sample.pub '示例用户'
+无参数时依次输入用户名、姓名（可中文，留空沿用用户名）、粘贴单行公钥全文。
+输入时不回显，按回车提交。无需保存文件，勿粘贴私钥。Ctrl+C 或 Ctrl+D 取消。
+预演后回车退出，r 重填，y 继续并再次核对指纹，再输入 CREATE 用户名 确认。
+单独使用 --dry-run 可交互填写并在预演后结束。文件方式只在 --apply 时申请开通。
+只接受单行 Ed25519、ECDSA 或 RSA（至少 3072 位）公钥，忽略注释。
+先与同事核对 SHA256 指纹。正式执行必须使用自己的交互终端并手动确认。
+sudo 输入管理员密码，sysadminctl 隐藏输入新账户强密码。请勿将密码写入命令。
+须先配置受信 SSH 别名和管理员公钥登录。
+请先独立核实并登记 SSH 主机密钥。严格校验沿用本机 SSH 配置和 known_hosts，
+脚本无独立主机密钥钉扎，另核对配置的完整主机名。
+公钥查重仅覆盖 /etc/ssh/authorized_keys/ 和管理员的 ~/.ssh/authorized_keys，
+不检查其他用户分散的授权文件或其他授权源。
+预演不提权，只读核对身份、账户、路径、组、静态加固片段和公钥冲突。
+不验证 sudo、sshd 完整配置、实际创建、密码交互或同事私钥登录。
+正式执行先检查 sshd -t，再开户并核验账户、组及 sshd -T 有效策略。
+仅在确认是本次新建的家目录时按需收紧到 0700，不递归修改。
+失败时优先撤销本次 SSH 授权，安全条件不足时保留 团队组，须人工复核。
+""" + RECOVERY)
+    parser.add_argument('-h', '--help', action='help', help='显示本帮助并退出')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--dry-run', action='store_true', help='仅做本地和远程只读检查（默认）')
+    mode.add_argument('--apply', action='store_true', help='检查并确认后正式开通')
+    parser.add_argument('user', metavar='用户名', help='小写字母开头，最多 31 位，可含数字和下划线')
+    parser.add_argument('file', metavar='公钥.pub', type=Path, help='本机普通 .pub 文件，不接受符号链接')
+    parser.add_argument('name', metavar='姓名', nargs='?', help='可省略，默认与用户名一致')
+    if sys.argv[1:] in ([], ['--dry-run']):
+        interactive(preview_only=bool(sys.argv[1:]))
+        return
+    a = parser.parse_args()
+    require(a.file.suffix == '.pub', '文件名须以 .pub 结尾')
+    name = a.name if a.name is not None else a.user
+    line, fp = validate(a.user, name, read_file(a.file, 8192))
+    connect(a.user, name, line, fp, a.apply)
+
+
+def guard(fn):
+    try:
+        fn()
+    except (KeyboardInterrupt, EOFError):
+        sys.exit('\n操作中断')
+    except Exception as error:
+        sys.exit(f'已停止：{error}')
+
+
+if __name__ == '__main__':
+    guard(main)

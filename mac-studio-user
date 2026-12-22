@@ -1,0 +1,13 @@
+#!/usr/bin/python3 -I
+"""Mac Studio 用户管理工具项目入口；支持符号链接安装到 ~/.local/bin。"""
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+from studio_manager.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    main()
